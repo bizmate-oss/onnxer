@@ -357,3 +357,34 @@ func TestSessionPoolSlogHook(t *testing.T) {
 		v.Close()
 	}
 }
+
+// Run racing Close must either fail cleanly or complete; never touch a
+// closed session. Run with -race.
+func TestSessionPoolCloseDuringRun(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		pool := newTestPool(t, 2)
+		tensor, err := NewTensorValue(pool.runtime, []float32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, []int64{1, 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 20; j++ {
+					out, err := pool.Run(context.Background(), map[string]*Value{"input": tensor})
+					for _, v := range out {
+						v.Close()
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+		}
+		pool.Close()
+		wg.Wait()
+		tensor.Close()
+	}
+}

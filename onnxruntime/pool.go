@@ -27,6 +27,10 @@ type SessionPool struct {
 	closed   atomic.Bool
 	hooks    []Hook
 	inflight sync.WaitGroup // tracks in-flight Run calls
+	// closeMu makes Run's closed check and inflight.Add atomic with respect
+	// to Close, so Close cannot start Wait (and free the sessions) between
+	// them.
+	closeMu sync.RWMutex
 
 	// cached from first session (all sessions share the same model)
 	inputNames  []string
@@ -157,17 +161,20 @@ func NewSessionPoolFromFile(runtime *Runtime, env *Env, modelPath string, n int,
 // It blocks until a session is available or ctx is cancelled.
 // This is safe to call from multiple goroutines concurrently.
 func (p *SessionPool) Run(ctx context.Context, inputs map[string]*Value, opts ...RunOption) (map[string]*Value, error) {
-	if p.closed.Load() {
-		return nil, fmt.Errorf("session pool is closed")
-	}
-
 	// Fast path: short-circuit if context is already cancelled
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	// Track in-flight run so Close() waits for us
+	// Track in-flight run so Close() waits for us. The check and the Add
+	// happen under closeMu so Close cannot slip in between them.
+	p.closeMu.RLock()
+	if p.closed.Load() {
+		p.closeMu.RUnlock()
+		return nil, fmt.Errorf("session pool is closed")
+	}
 	p.inflight.Add(1)
+	p.closeMu.RUnlock()
 	defer p.inflight.Done()
 
 	// Borrow a session
@@ -315,7 +322,10 @@ func (p *SessionPool) ResetStats() {
 
 // Close waits for in-flight runs to complete, then drains the pool and closes all sessions.
 func (p *SessionPool) Close() {
-	if !p.closed.CompareAndSwap(false, true) {
+	p.closeMu.Lock()
+	swapped := p.closed.CompareAndSwap(false, true)
+	p.closeMu.Unlock()
+	if !swapped {
 		return
 	}
 
